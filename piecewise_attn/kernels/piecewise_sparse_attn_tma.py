@@ -1,5 +1,5 @@
 # Copyright (c) 2025-2026, Haopeng Li
-
+# Update by Huu Chi Nguyen (adding positional bias for attention)
 import functools
 import warnings
 
@@ -291,11 +291,22 @@ def piecewise_sparse_attention_fwd_kernel(
     p_o = tl.make_tensor_descriptor(o + i_bh * T * V, (T, V), (V, 1), (BT, BV))
     p_o.store([i_t * BT, i_v * BV], acc.to(b_q.dtype))
 
+
+@triton.autotune(
+    configs=[
+        triton.Config({"GROUP_SIZE": GROUP_SIZE}, num_warps=num_warps, num_stages=num_stages)
+        for GROUP_SIZE in [32, 64, 128]
+        for num_warps in [4, 8]
+        for num_stages in [2, 3, 4]
+    ],
+    key=["T"],
+)
 @triton.jit
 def piecewise_sparse_attention_fwd_kernel_pos(
     q, k, v, pos, pos_c,
     kc, vc,
-    h, o,
+    h, p_bar,  # <-- NEW: p_bar added
+    o,
     indices,
     scale,
     T,
@@ -306,49 +317,55 @@ def piecewise_sparse_attention_fwd_kernel_pos(
     BV: tl.constexpr,
     NT: tl.constexpr,
     NS: tl.constexpr,
-    GROUP_SIZE: tl.constexpr
+    GROUP_SIZE: tl.constexpr,
 ):
     i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    
+
     p_q = tl.make_tensor_descriptor(q + i_bh * T * K, (T, K), (K, 1), (BT, BK))
     b_q = p_q.load([i_t * BT, 0])
-    
+
     acc = tl.zeros([BT, BV], dtype=tl.float32)
     l_i = tl.zeros((BT,), dtype=tl.float32)
-    m_i = tl.zeros((BT,), dtype=tl.float32) - float('inf')
-    
+    m_i = tl.zeros((BT,), dtype=tl.float32) - float("inf")
+
     sm_scale = scale * 1.44269504
 
-    # Phase 1: Exact Attention
+    # Phase 1: Exact Attention (unchanged)
     for i in range(NS):
         i_n = tl.load(indices + i_bh * NT * NS + i_t * NS + i).to(tl.int32)
         bos = i_n * BT
-        
+
         p_k = tl.make_tensor_descriptor(k + i_bh * T * K, (T, K), (K, 1), (BT, BK))
         p_v = tl.make_tensor_descriptor(v + i_bh * T * V, (T, V), (V, 1), (BT, BV))
-        p_pos = tl.make_tensor_descriptor(pos + i_bh * T * T, (T,T), (T,1), (BT,BT)  )
+        p_pos = tl.make_tensor_descriptor(pos + i_bh * T * T, (T, T), (T, 1), (BT, BT))
         b_k = p_k.load([bos, 0])
         b_v = p_v.load([bos, i_v * BV])
         b_pos = p_pos.load([i_t * BT, bos])
-        
+
         b_s = tl.dot(b_q, tl.trans(b_k)) * sm_scale
-        b_s += b_pos * 1.44269504  # scale pos to base-2 for exp2
-        b_s += tl.where((bos + tl.arange(0, BT))[None, :] < T, 0, float("-inf"))
-        
+        b_s += b_pos * 1.44269504
+        b_s += tl.where(
+            (bos + tl.arange(0, BT))[None, :] < T, 0, float("-inf")
+        )
+
         new_m_i = tl.maximum(m_i, tl.max(b_s, -1))
         alpha = tl.math.exp2(m_i - new_m_i)
         score = tl.math.exp2(b_s - new_m_i[:, None])
-        
+
         l_i = l_i * alpha + tl.sum(score, -1)
         acc = acc * alpha[:, None] + tl.dot(score.to(b_v.dtype), b_v)
         m_i = new_m_i
 
-    # Phase 2: Approx Attention (Zeroth-Order)
+    # Phase 2: Approx Attention (Zeroth-Order, unchanged logic but pos baked in)
     last_chunk_len = T - (NT - 1) * BT
 
     offs_n_idx = tl.arange(0, triton.next_power_of_2(NS))
-    loaded_indices = tl.load(indices + i_bh * NT * NS + i_t * NS + offs_n_idx, mask=offs_n_idx < NS, other=-1)
-    
+    loaded_indices = tl.load(
+        indices + i_bh * NT * NS + i_t * NS + offs_n_idx,
+        mask=offs_n_idx < NS,
+        other=-1,
+    )
+
     g_l = tl.zeros([BT], dtype=tl.float32)
 
     for start_n in range(0, NT, GROUP_SIZE):
@@ -356,18 +373,19 @@ def piecewise_sparse_attention_fwd_kernel_pos(
         b_kc = p_kc.load([start_n, 0])
         p_pos_c = tl.make_tensor_descriptor(pos_c + i_bh * T * NT, (T, NT), (NT, 1), (BT, GROUP_SIZE))
         b_pos_c = p_pos_c.load([i_t * BT, start_n])
-        
+
+        # 0th-order score: q @ k_bar + pos_bar  (both scaled)
         b_s_mean = tl.dot(b_q, tl.trans(b_kc)) * sm_scale
-        b_s_mean += b_pos_c * 1.44269504  # scale pos to base-2 for exp2
-        
+        b_s_mean += b_pos_c * 1.44269504
+
         chunk_indices = start_n + tl.arange(0, GROUP_SIZE)
         current_lens = tl.where(chunk_indices == NT - 1, last_chunk_len, BT)
         current_lens = current_lens.to(tl.float32)
-        
+
         is_in_indices = chunk_indices[:, None] == loaded_indices[None, :]
         mask_is_selected = tl.max(is_in_indices, axis=1)
         valid_mask = (chunk_indices < NT) & (mask_is_selected == 0)
-        
+
         b_s_mean = tl.where(valid_mask[None, :], b_s_mean, float("-inf"))
 
         new_m_i = tl.maximum(m_i, tl.max(b_s_mean, 1))
@@ -375,29 +393,35 @@ def piecewise_sparse_attention_fwd_kernel_pos(
         acc = acc * alpha[:, None]
         l_i = l_i * alpha
         m_i = new_m_i
-        
-        prob_chunk = tl.math.exp2(b_s_mean - m_i[:, None]) 
-        
+
+        prob_chunk = tl.math.exp2(b_s_mean - m_i[:, None])
+
         p_vc = tl.make_tensor_descriptor(vc + i_bh * NT * V, (NT, V), (V, 1), (GROUP_SIZE, BV))
         b_vc = p_vc.load([start_n, i_v * BV])
-        
+
         acc += tl.dot(prob_chunk.to(b_vc.dtype), b_vc)
         weighted_prob = prob_chunk * current_lens[None, :]
         g_l += tl.sum(weighted_prob, axis=1)
 
-    # Phase 3: Approx Attention (First-Order)
-    p_h = tl.make_tensor_descriptor(h + i_bh * K * V , (K, V), (V, 1), (BK, BV))
+    # Phase 3: First-Order Correction (key term H̄ + positional term P̄)
+    p_h = tl.make_tensor_descriptor(h + i_bh * K * V, (K, V), (V, 1), (BK, BV))
     b_h = p_h.load([0, i_v * BV])
 
-    b_r = tl.dot(b_q, b_h.to(b_q.dtype)) 
-    correction_scale = g_l * (1.0 / T) * scale
+    # FIX: also load p_bar and add to correction
+    p_pbar = tl.make_tensor_descriptor(p_bar + i_bh * V, (V,), (1,), (BV,))  # [V]
+    b_pbar = p_pbar.load([i_v * BV])  # shape [BV]
+
+    correction_scale = g_l * (1.0 / T) * scale  # shape [BT]
+
+    b_r = tl.dot(b_q, b_h.to(b_q.dtype))        # [BT, BV]: key 1st-order
+    b_r += b_pbar[None, :]                        # [BT, BV]: + positional 1st-order
 
     acc += b_r * correction_scale[:, None]
 
-    # Final
+    # Final normalisation
     l_i += g_l
     acc /= l_i[:, None]
-    
+
     p_o = tl.make_tensor_descriptor(o + i_bh * T * V, (T, V), (V, 1), (BT, BV))
     p_o.store([i_t * BT, i_v * BV], acc.to(b_q.dtype))
     
@@ -448,23 +472,26 @@ def piecewise_sparse_attention_pos(q, k, v, pos, density=0.1, block_size=64, sca
         warnings.warn(
             "Optimization Note: Best performance is achieved on the Hopper platform (e.g., H100). "
             "Current platform may experience sub-optimal execution speeds.",
-            UserWarning
+            UserWarning,
         )
-        
+
     B, H, T, K, V = *k.shape, v.shape[-1]
-    scale = K ** -0.5 if scale is None else scale
+    scale = K**-0.5 if scale is None else scale
+    q = q.contiguous()
+    k = k.contiguous()
+    v = v.contiguous()
     pos = pos.contiguous()
 
     NT = triton.cdiv(T, block_size)
     BK = min(128, triton.next_power_of_2(K))
     BV = min(128, triton.next_power_of_2(V))
 
-    # Precompute per-chunk positional means for the zeroth-order approximation
+    # ── Precompute pos_c: per-(query-block, key-block) mean of pos ──────────
     # pos: (B, H, T, T) -> pos_c: (B, H, T, NT)
     last_chunk_len = T - (NT - 1) * block_size
     if last_chunk_len == block_size:
-        pos_view = pos.view(B, H, T, NT, block_size)
-        pos_c = pos_view.mean(dim=-1)
+        pos_view = pos.view(B, H, T, NT, block_size)    
+        pos_c = pos_view.mean(dim=-1)                          # (B,H,T,NT)
     else:
         pad_k = NT * block_size - T
         pos_padded = F.pad(pos, (0, pad_k))
@@ -472,31 +499,75 @@ def piecewise_sparse_attention_pos(q, k, v, pos, density=0.1, block_size=64, sca
         lengths = torch.full((NT,), block_size, device=pos.device, dtype=torch.float32)
         lengths[-1] = last_chunk_len
         pos_sum = pos_view.sum(dim=-1, dtype=torch.float32)
-        pos_c = (pos_sum / lengths[None, None, None, :]).to(pos.dtype)
+        pos_c = (pos_sum / lengths[None, None, None, :]).to(pos.dtype)  # (B,H,T,NT)
 
     pos_c = pos_c.contiguous()
 
+    # ── Precompute P̄ = mean_j { Σ_n (pos_{t,jB+n} - pos_c_{t,j}) * v_{j,n} } ──
+    # pos shape: (B, H, T, T) — we treat the key-dimension T as (NT, block_size)
+    # pos_residual: (B, H, T, NT, block_size) = pos - pos_c expanded
+    if last_chunk_len == block_size:
+        pos_full = pos.view(B, H, T, NT, block_size)
+    else:
+        pos_full = F.pad(pos, (0, pad_k)).view(B, H, T, NT, block_size)
+
+    # pos_c: (B,H,T,NT) -> (B,H,T,NT,1) for broadcast
+    pos_residual = pos_full - pos_c.unsqueeze(-1)              # (B,H,T,NT,block_size)
+
+    # v: (B,H,T,V) -> reshape to (B,H,NT,block_size,V)
+    if last_chunk_len == block_size:
+        v_blocks = v.view(B, H, NT, block_size, V)
+    else:
+        v_blocks = F.pad(v.view(B, H, T, V), (0, 0, 0, pad_k)).view(B, H, NT, block_size, V)
+
+    # P_j(t) = Σ_n pos_residual[t,j,n] * v[j,n]  -> (B,H,T,NT,V)
+    # pos_residual: (B,H,T,NT,block_size) x v_blocks: (B,H,NT,block_size,V)
+    # We need to contract over the block_size dimension
+    # Broadcast v_blocks to (B,H,T,NT,block_size,V) is expensive;
+    # instead use einsum over the block_size dim:
+    P_j = torch.einsum('bhtjn, bhjnv -> bhtjv', pos_residual, v_blocks)  # (B,H,T,NT,V)
+
+    # P̄ = mean over j (NT dim) and then over t for global statistic
+    # Following PISA: H̄ = (1/N) Σ_j H_j  (global, not query-dependent)
+    # P_j is query(t)-dependent via pos_residual, so we average over both t and j
+    # to get a single global (B,H,V) correction vector
+    p_bar = P_j.mean(dim=(2, 3))                               # (B,H,V)
+    p_bar = p_bar.contiguous()
+
+    # ── Key/value block statistics ───────────────────────────────────────────
     qc, kc, vc, h, bias = fused_chunk_reduce(q, k, v, block_size, use_bias=use_bias)
-    
-    score = torch.einsum('bhid, bhjd -> bhij', qc, kc * scale)
+
+    # ── FIX Bug 5: Top-K selection includes positional bias ─────────────────
+    # qc: (B,H,NT,K), kc: (B,H,NT,K), pos_c: (B,H,T,NT)
+    # For block-level score we need (query_block i, key_block j): use mean over query rows
+    # pos_c is (B,H,T,NT); average over the T(query) dim per query-block -> (B,H,NT,NT)
+    if last_chunk_len == block_size:
+        pos_c_blocks = pos_c.view(B, H, NT, block_size, NT).mean(dim=3)
+    else:
+        pad_q = NT * block_size - T
+        pos_c_blocks = F.pad(pos_c, (0, 0, 0, pad_q)).view(B, H, NT, block_size, NT).mean(dim=3)
+    # (B,H,NT,NT): [query_block, key_block]
+
+    score = torch.einsum('bhid, bhjd -> bhij', qc, kc * scale) + pos_c_blocks * scale
     if bias is not None:
         score = torch.softmax(score + torch.log(bias + 1e-5), dim=-1)
 
     top_k = max(1, int(density * NT))
-    indices = torch.topk(score, k=top_k, dim=-1).indices 
-    
+    indices = torch.topk(score, k=top_k, dim=-1).indices
+
     o = torch.empty_like(v)
 
     grid = (triton.cdiv(V, BV), NT, B * H)
     piecewise_sparse_attention_fwd_kernel_pos[grid](
         q=q, k=k, v=v, pos=pos, pos_c=pos_c,
         kc=kc, vc=vc,
-        h=h, o=o,
+        h=h, p_bar=p_bar,   # <-- pass p_bar
+        o=o,
         indices=indices,
         scale=scale,
         T=T, K=K, V=V,
         BT=block_size, BK=BK, BV=BV,
-        NT=NT, NS=top_k
+        NT=NT, NS=top_k,
     )
-    
+
     return o

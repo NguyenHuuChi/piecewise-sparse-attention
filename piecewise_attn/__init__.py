@@ -1,1 +1,4 @@
-from .kernels.piecewise_sparse_attn_tma import piecewise_sparse_attention
+from .kernels.piecewise_sparse_attn_tma import (
+    piecewise_sparse_attention,
+    piecewise_sparse_attention_pos,
+)
